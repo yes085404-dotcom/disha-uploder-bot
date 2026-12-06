@@ -1,0 +1,416 @@
+import asyncio, base64, html, io, json, os, re, shutil, sqlite3, subprocess, time
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message, BufferedInputFile)
+from aiogram import BaseMiddleware
+from Crypto.Cipher import AES
+from PIL import Image, ImageDraw, ImageFont
+import classplus as cp
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+OWNER_ID  = int(os.getenv("OWNER_ID", "0"))
+WVD       = os.getenv("WVD", "device.wvd")
+LOCAL_API = os.getenv("LOCAL_API", "http://localhost:8081")
+PORT      = int(os.getenv("PORT", "10000"))
+WORKDIR   = Path("/tmp/work"); WORKDIR.mkdir(exist_ok=True)
+DBP       = os.getenv("DB_PATH", "/tmp/bot.db")
+MIN_FREE_GB = 1.2
+MAX_MB      = 1900
+BRAND   = "MR_Toxic_1"
+COURSE_NAME = "12th Science हिंदी माध्यम क्रैश कोर्स 2027"
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+BRACKET_RE = re.compile(r'^(?P<sec>[^\[]*?)\s*\[(?P<crumb>[^\]]*)\]\s*(?P<title>.+?)\s*:\s*(?P<url>https?://\S+)$')
+PLAIN_RE   = re.compile(r'^(?P<title>.+?)\s*:\s*(?P<url>https?://\S+)$')
+
+db = sqlite3.connect(DBP, check_same_thread=False)
+db.executescript("""
+CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, channel TEXT);
+CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, owner INTEGER, channel TEXT,
+ status TEXT DEFAULT 'ready', total INTEGER DEFAULT 0, done INTEGER DEFAULT 0,
+ fail INTEGER DEFAULT 0, cur TEXT DEFAULT '', quality TEXT DEFAULT '720');
+CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, job INTEGER, idx INTEGER,
+ section TEXT, title TEXT, url TEXT, status TEXT DEFAULT 'wait', err TEXT);
+""")
+db.commit()
+
+dp = Dispatcher(); lock = asyncio.Lock(); smsg = {}; active = {}; BOT = None
+pink_flip = {"on": True}
+
+def q(sql, *a):
+    c = db.execute(sql, a); db.commit(); return c
+
+def cfg(k, d=None):
+    r = q("SELECT v FROM kv WHERE k=?", k).fetchone(); return r[0] if r else d
+
+def setcfg(k, v): q("INSERT OR REPLACE INTO kv VALUES(?,?)", k, v)
+
+def free_gb(): return shutil.disk_usage(WORKDIR).free / 1073741824
+
+def clean(t):
+    t = re.sub(r'[^\w\s\-.()]', '_', t).strip()
+    return re.sub(r'\s+', ' ', t)[:70] or "file"
+
+class OwnerOnly(BaseMiddleware):
+    async def __call__(self, h, e, d):
+        u = d.get("event_from_user")
+        if u and u.id == OWNER_ID: return await h(e, d)
+
+dp.message.middleware(OwnerOnly()); dp.callback_query.middleware(OwnerOnly())
+
+# ---------------- caption ----------------
+def cap(idx, title, section, ext):
+    pink_flip["on"] = not pink_flip["on"]
+    c = "🩷" if pink_flip["on"] else "🩵"
+    handle = cfg("brand", BRAND)
+    return (f"──── ✦ <b>{idx:03d}</b> ✦ ────\n\n"
+            f"<blockquote>{c} 💫 {html.escape(section)[:120]}</blockquote>\n\n"
+            f"📁 <b>Title :</b> {html.escape(title)[:220]}\n\n"
+            f"╰──── File : @{handle}.{ext}\n\n"
+            f"<blockquote>{c} 📚 Course : {html.escape(cfg('course_name', COURSE_NAME))}</blockquote>\n\n"
+            f"🌟 <b>Extracted By :</b> @{handle}")
+
+# ---------------- thumbnail ----------------
+def make_thumb(idx, title) -> Path | None:
+    base = cfg("thumb")
+    if not base or not Path(base).exists(): return None
+    img = Image.open(base).convert("RGB")
+    img = img.resize((320, int(320 * img.height / img.width)))
+    d = ImageDraw.Draw(img)
+    try: f1 = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 26)
+    except Exception: f1 = ImageFont.load_default()
+    d.rectangle([0, 0, img.width, 38], fill=(255, 182, 213))
+    d.text((8, 6), f"#{idx:03d}", font=f1, fill=(20, 20, 20))
+    d.rectangle([0, img.height - 46, img.width, img.height], fill=(173, 216, 230))
+    d.text((8, img.height - 40), title[:34], font=f1, fill=(20, 20, 20))
+    out = WORKDIR / f"th_{idx}.jpg"; img.save(out, quality=80)
+    return out
+
+# ---------------- token ----------------
+async def token(sess):
+    t = cfg("token")
+    if t: return t
+    e, p = cfg("email"), cfg("pass")
+    if not e: raise RuntimeError("लॉगिन नहीं — /login")
+    t = await cp.login(sess, e, p)
+    if not t: raise RuntimeError("लॉगिन फेल")
+    setcfg("token", t); return t
+
+async def with_token(sess, fn):
+    try: return await fn(await token(sess))
+    except PermissionError:
+        q("DELETE FROM kv WHERE k='token'"); return await fn(await token(sess))
+
+# ---------------- resolve ----------------
+async def resolve(sess, url):
+    if "youtu" in url: return "yt", {"video_id": url}, None, "", ""
+    cid, vid = cp.ids(url)
+    if not vid:
+        if ".m3u8" in url: return "raw_hls", {}, url, "", ""
+        return "raw_file", {}, url, "", ""
+    d = await with_token(sess, lambda t: cp.item(sess, t, cid, vid))
+    if not d: raise RuntimeError("आइटम नहीं मिला")
+    drm = d.get("webdrm_links") or d.get("encrypted_links") or []
+    if not drm: drm = await with_token(sess, lambda t: cp.drm(sess, t, cid, vid)) or []
+    if drm: return "drm", d, drm[0], cid, vid
+    if d.get("material_type") == "PDF" or d.get("pdf_link"): return "pdf", d, None, cid, vid
+    if d.get("download_link"): return "direct", d, None, cid, vid
+    if d.get("youtube_url") or d.get("video_id"): return "yt", d, None, cid, vid
+    raise RuntimeError("सोर्स नहीं पहचाना")
+
+def decrypt_pdf(src, dst, key, iv_b64):
+    iv = base64.b64decode(base64.b64decode(iv_b64))
+    data = AES.new(key.encode()[:16], AES.MODE_CBC, iv).decrypt(src.read_bytes())
+    p = data[-1]; dst.write_bytes(data[:-p] if 0 < p <= 16 else data)
+
+async def wv_keys(sess, pssh, lic, extra):
+    from pywidevine.cdm import Cdm
+    from pywidevine.device import Device
+    from pywidevine.pssh import PSSH
+    cdm = Cdm.from_device(Device.load(WVD)); sid = cdm.open()
+    ch = cdm.get_license_challenge(sid, PSSH(pssh))
+    h = {"User-Agent": UA, "Content-Type": "application/octet-stream",
+         "x-access-token": await token(sess), **extra}
+    async with sess.post(lic, data=ch, headers=h, timeout=40) as r:
+        body = await r.read()
+        if r.status != 200: raise RuntimeError(f"license {r.status}")
+    try: lb = (await r.json(content_type=None))["license"]
+    except Exception: lb = base64.b64encode(body).decode()
+    cdm.parse_license(sid, lb)
+    ks = [(k.kid.hex, k.key.hex()) for k in cdm.get_keys(sid) if k.type == "CONTENT"]
+    cdm.close(sid); return ks
+
+async def get_keys(sess, d, link, vid):
+    m3 = link.get("url") or link.get("hls_url") or d.get("video_player_url")
+    lic = link.get("license_url") or d.get("drm_license_url")
+    if not m3 or not lic: raise RuntimeError("DRM अधूरा")
+    async with sess.get(m3, headers={"User-Agent": UA}) as r: txt = await r.text()
+    m = re.search(r'URI="data:text/plain;base64,([A-Za-z0-9+/=]+)"', txt)
+    if not m: raise RuntimeError("PSSH नहीं")
+    ex = {}
+    if d.get("drm_certificate_url"): ex["X-AxDRM-Message"] = d["drm_certificate_url"]
+    keys = await wv_keys(sess, m.group(1), lic, ex)
+    man = cfg("keysfile")
+    if man and Path(man).exists():   # parat 4
+        for line in Path(man).read_text().splitlines():
+            if line.startswith(vid + " "):
+                keys.append(tuple(line.split()[1].split(":")))
+    return m3, keys
+
+# ---------------- monitor ----------------
+async def monitor(iid, size=None):
+    last, sp = 0, []
+    while iid in active:
+        cur = sum(p.stat().st_size for p in WORKDIR.glob(f"{iid}_*") if p.is_file())
+        d = cur - last; last = cur; sp = (sp + [d])[-5:]
+        avg = sum(sp) / len(sp)
+        active[iid] = {"bytes": cur, "speed": avg,
+                       "eta": int((size - cur) / avg) if size and avg else 0}
+        await asyncio.sleep(1)
+
+# ---------------- handle ----------------
+async def handle(sess, iid, url):
+    idx, sec, title = q("SELECT idx,section,title FROM items WHERE id=?", iid).fetchone()
+    q("UPDATE items SET status='working' WHERE id=?", iid)
+    jid = q("SELECT job FROM items WHERE id=?", iid).fetchone()[0]
+    q("UPDATE jobs SET cur=? WHERE id=?", f"{idx}. {title}", jid)
+    ch = q("SELECT channel FROM jobs WHERE id=?", jid).fetchone()[0]
+    quality = q("SELECT quality FROM jobs WHERE id=?", jid).fetchone()[0]
+    base = WORKDIR / f"{iid}_{clean(title)}"
+    kind, d, link, cid, vid = await resolve(sess, url)
+    size = None; out = None; ext = "mp4"; mon = None
+
+    try:
+        if kind in ("drm", "raw_hls"):
+            keys = []
+            m3 = link
+            if kind == "drm": m3, keys = await get_keys(sess, d, link, vid)
+            enc = base.with_suffix(".enc")
+            cmd = ["N_m3u8DL-RE", m3, "--save-name", "v", "--save-dir", str(WORKDIR),
+                   "--tmp-dir", "/tmp/tmpdl", "--mux-after-done", "format=mp4",
+                   "--select-video", f"res={quality}", "--select-audio", "best", "--no-log"]
+            for k_, v_ in keys: cmd += ["--key", f"{k_}:{v_}"]
+            mon = asyncio.create_task(monitor(iid))
+            active[iid] = {"bytes": 0, "speed": 0, "eta": 0}
+            subprocess.run(cmd, check=True, capture_output=True)
+            out = next(WORKDIR.glob("v.mp4"), None)
+            if out: out = out.rename(base.with_suffix(".mp4"))
+
+        elif kind == "pdf":
+            ext = "pdf"; raw = base.with_suffix(".enc")
+            async with sess.get(d["pdf_link"], headers={"User-Agent": UA}) as r:
+                raw.write_bytes(await r.read())
+            if raw.read_bytes()[:4] == b"%PDF": out = raw.rename(base.with_suffix(".pdf"))
+            else:
+                out = base.with_suffix(".pdf")
+                decrypt_pdf(raw, out, d["pdf_encryption_key"], d["iv_string"]); raw.unlink(missing_ok=True)
+
+        elif kind == "direct":
+            out = base.with_suffix(".mp4")
+            async with sess.get(d["download_link"], headers={"User-Agent": UA}) as r:
+                size = int(r.headers.get("Content-Length", 0)) or None
+                mon = asyncio.create_task(monitor(iid, size))
+                active[iid] = {"bytes": 0, "speed": 0, "eta": 0}
+                out.write_bytes(await r.read())
+            if d.get("decryption_key"):
+                dec = base.with_suffix(".dec.mp4")
+                subprocess.run(["mp4decrypt", "--key", f"1:{d['decryption_key']}",
+                                str(out), str(dec)], check=True)
+                out.unlink(); out = dec
+
+        elif kind == "yt":
+            ck = cfg("cookies")
+            cmd = ["yt-dlp", "-f", f"bv*[height<={quality}]+ba/b[height<={quality}]",
+                   "--merge-output-format", "mp4", "-o", str(base) + ".%(ext)s"]
+            if ck and Path(ck).exists(): cmd += ["--cookies", ck]
+            cmd.append(d.get("video_id") or url)
+            subprocess.run(cmd, check=True, capture_output=True)
+            out = next(WORKDIR.glob(f"{iid}_*.mp4"), None)
+
+        else:
+            out = base.with_suffix(".mp4")
+            async with sess.get(url, headers={"User-Agent": UA}) as r: out.write_bytes(await r.read())
+
+        if not out or not out.exists(): raise RuntimeError("फाइल नहीं बनी")
+        if out.stat().st_size > MAX_MB * 1048576: raise RuntimeError("बहुत बड़ी")
+
+        th = make_thumb(idx, title)
+        await upload(ch, out, cap(idx, title, sec, ext), "video" if ext == "mp4" else "document", th)
+        q("UPDATE items SET status='done' WHERE id=?", iid)
+    finally:
+        if mon: active.pop(iid, None); mon.cancel()
+        for p in WORKDIR.glob(f"{iid}_*"): p.unlink(missing_ok=True)
+        for p in WORKDIR.glob(f"th_{idx}.jpg"): p.unlink(missing_ok=True)
+        for p in WORKDIR.glob("v.mp4"): p.unlink(missing_ok=True)
+
+async def upload(ch, path, caption, kind, thumb):
+    f = FSInputFile(path)
+    kw = {"caption": caption[:1024], "parse_mode": ParseMode.HTML}
+    if thumb and thumb.exists(): kw["thumbnail"] = FSInputFile(thumb)
+    if kind == "video":
+        kw["supports_streaming"] = True; await BOT.send_video(ch, f, **kw)
+    else: await BOT.send_document(ch, f, **kw)async def run_job(jid):
+    async with lock:
+        q("UPDATE items SET status='wait' WHERE job=? AND status='working'", jid)
+        q("UPDATE jobs SET status='running' WHERE id=?", jid)
+        rows = q("SELECT id,url FROM items WHERE job=? AND status='wait' ORDER BY idx", jid).fetchall()
+        lim = int(cfg("limit", "0"))
+        n = 0
+        async with aiohttp.ClientSession() as sess:
+            for iid, url in rows:
+                if q("SELECT status FROM jobs WHERE id=?", jid).fetchone()[0] == "stopped": break
+                if lim and n >= lim: break
+                if free_gb() < MIN_FREE_GB:
+                    q("UPDATE jobs SET status='paused' WHERE id=?", jid)
+                    await BOT.send_message(smsg[jid][0], "डिस्क कम — रोका। /clean"); return
+                ok = False
+                for att in (1, 2):
+                    try: await handle(sess, iid, url); ok = True; break
+                    except Exception as e:
+                        if att == 2:
+                            q("UPDATE items SET status='fail', err=? WHERE id=?", str(e)[:250], iid)
+                            q("UPDATE jobs SET fail=fail+1 WHERE id=?", jid)
+                        await asyncio.sleep(4)
+                q("UPDATE jobs SET done=done+1 WHERE id=?", jid); n += 1
+                await status(jid)
+                if n % 10 == 0: await backup(jid)
+                await asyncio.sleep(int(cfg("delay", "3")))
+        q("UPDATE jobs SET status='done', cur='' WHERE id=? AND status='running'", jid)
+        await status(jid)
+
+async def status(jid):
+    if jid not in smsg: return
+    c, m = smsg[jid]
+    st, tot, done, fl, cur = q("SELECT status,total,done,fail,cur FROM jobs WHERE id=?", jid).fetchone()
+    left = tot - done
+    pct = int(done / tot * 100) if tot else 0
+    bar = "█" * (pct // 5) + "░" * (20 - pct // 5)
+    cur_i = q("SELECT id FROM items WHERE job=? AND status='working'", jid).fetchone()
+    a = active.get(cur_i[0]) if cur_i else None
+    sub = ""
+    if a:
+        mb = a["bytes"] / 1048576
+        sp = a["speed"] / 1048576
+        eta = a["eta"]
+        sub = (f"\n▰▰▰▱▱ {mb:.1f} MB · {sp:.1f} MB/s"
+               + (f" · {eta//60}m{eta%60}s" if eta else ""))
+    spd = a["speed"] / 1048576 if a else 0
+    eta_all = int(left * 320 / spd) if spd > 0.2 else 0
+    txt = (f"<b>{st.upper()}</b> · डिस्क {free_gb():.1f}GB\n"
+           f"<code>{bar}</code> {pct}%\n\n"
+           f"पूरा {done}/{tot} · बाकी {left} · फेल {fl}\n"
+           f"गति {spd:.1f} MB/s" + (f" · शेष {eta_all//3600}h{(eta_all%3600)//60}m" if eta_all else "")
+           + f"\n\n{html.escape(cur or '-')}{sub}")
+    try: await BOT.edit_message_text(txt, c, m, parse_mode=ParseMode.HTML)
+    except Exception: pass
+
+async def backup(jid):
+    rows = q("SELECT idx,section,title,url,status FROM items WHERE job=? ORDER BY idx", jid).fetchall()
+    data = {"job": jid, "items": rows}
+    try:
+        await BOT.send_document(OWNER_ID, BufferedInputFile(
+            json.dumps(data, ensure_ascii=False).encode(), f"backup_{jid}.json"))
+    except Exception: pass
+      def kb(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=c) for t, c in r] for r in rows])
+
+@dp.message(Command("start"))
+@dp.message(Command("help"))
+async def c_help(m: Message):
+    await m.answer("setup: /login /channel /quality /brand /thumb /course\n"
+                   "chalana: /sync /test /go /pause /resume /stop /skip /limit\n"
+                   "dekho: /status /stats /errors /export /verify\n"
+                   "safai: /clean /index")
+
+@dp.message(Command("login"))
+async def c_login(m: Message):
+    p = (m.text or "").split(maxsplit=1)
+    if len(p) < 2 or "|" not in p[1]: return await m.answer("/login email|pass")
+    e, pw = p[1].split("|", 1)
+    setcfg("email", e.strip()); setcfg("pass", pw.strip()); q("DELETE FROM kv WHERE k='token'")
+    async with aiohttp.ClientSession() as s:
+        try: await token(s)
+        except Exception as x: return await m.answer(f"fail: {x}")
+    await m.answer("login ok")
+
+@dp.message(Command("token"))
+async def c_tok(m: Message):
+    p = (m.text or "").split(maxsplit=1)
+    if len(p) < 2: return await m.answer("/token jwt")
+    setcfg("token", p[1].strip()); await m.answer("set")
+
+@dp.message(Command("channel"))
+async def c_ch(m: Message):
+    p = (m.text or "").split(maxsplit=1)
+    if len(p) < 2: return await m.answer("/channel @ch")
+    q("INSERT OR REPLACE INTO users VALUES(?,?)", m.from_user.id, p[1].strip())
+    await m.answer(f"<code>{html.escape(p[1])}</code>", parse_mode=ParseMode.HTML)
+
+@dp.message(Command("quality"))
+async def c_q(m: Message):
+    p = (m.text or "").split(maxsplit=1); setcfg("quality", p[1] if len(p) > 1 else "720")
+    await m.answer("ok")
+
+@dp.message(Command("brand"))
+async def c_b(m: Message):
+    p = (m.text or "").split(maxsplit=1)
+    if len(p) > 1: setcfg("brand", p[1].strip().lstrip("@"))
+    await m.answer(f"brand: @{cfg('brand', BRAND)}")
+
+@dp.message(Command("course"))
+async def c_c(m: Message):
+    p = (m.text or "").split(maxsplit=1)
+    if len(p) > 1: setcfg("course_name", p[1].strip())
+    await m.answer(cfg("course_name", COURSE_NAME))
+
+@dp.message(Command("thumb"))
+async def c_th(m: Message):
+    if not m.photo: return await m.answer("फोटो भेजो")
+    p = WORKDIR / "thumb.jpg"
+    await m.bot.download(m.photo[-1], destination=p)
+    setcfg("thumb", str(p)); await m.answer("थंबनेल सेट ✅")
+
+@dp.message(F.document)
+async def on_doc(m: Message):
+    name = (m.document.file_name or "").lower()
+    p = WORKDIR / ("cookies.txt" if name.endswith(".txt") and "cookie" in name else "in.txt")
+    await m.bot.download(m.document, destination=p)
+    if "cookie" in name: setcfg("cookies", str(p)); return await m.answer("कुकीज़ सेट")
+    if name.endswith(".json"): setcfg("keysfile", str(p)); return await m.answer("चाबी फाइल सेट")
+    section, items, seen = "", [], set()
+    for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line: continue
+        b = BRACKET_RE.match(line)
+        if b:
+            sec = b.group("sec").strip() or section
+            cr = [c.strip() for c in b.group("crumb").split("→") if c.strip()]
+            path = " / ".join([sec] + cr); title, url = b.group("title").strip(), b.group("url")
+        else:
+            pl = PLAIN_RE.match(line)
+            if not pl: section = line[:80]; continue
+            title, url = pl.group("title").strip(), pl.group("url")
+            if title.lower().startswith("thumbnail"): continue
+            if section and title.startswith(section): title = title[len(section):].strip()
+            path = section
+        if not title or url in seen: continue
+        seen.add(url); items.append((path, title, url))
+    if not items: return await m.answer("लिंक नहीं")
+    ch = q("SELECT channel FROM users WHERE id=?", m.from_user.id).fetchone()
+    if not ch or not ch[0]: return await m.answer("/channel पहले")
+    jid = q("INSERT INTO jobs(owner,channel,total,quality) VALUES(?,?,?,?)",
+            m.from_user.id, ch[0], len(items), cfg("quality", "720")).lastrowid
+    for i, (s, t, u) in enumerate(items, 1):
+        q("INSERT INTO items(job,idx,section,title,url) VALUES(?,?,?,?,?)", jid, i, s, t, u)
+    await m.answer(f"<b>{len(items)} आइटम</b>", reply_markup=kb([("▶️ शुरू", f"go:{jid}"), ("👁 प्रीव्यू", f"pv:{jid}")]), parse_mode=ParseMode.HTML)
