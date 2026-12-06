@@ -1,0 +1,6 @@
+aiogram==3.15.0
+aiohttp
+yt-dlp
+pywidevine
+pycryptodome
+pillow
