@@ -9,7 +9,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.filters import Command
-from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile,
+from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, FSInputFile,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 from Crypto.Cipher import AES
 from PIL import Image, ImageDraw, ImageFont
@@ -229,17 +229,33 @@ async def handle(sess, iid, url):
             m3 = link
             if kind == "drm":
                 m3, keys = await get_keys(sess, d, link, vid)
-            cmd = ["N_m3u8DL-RE", m3, "--save-name", "v", "--save-dir", str(WORKDIR),
+            active[iid] = {"bytes": 0, "speed": 0, "eta": 0}
+            mon = asyncio.create_task(monitor(iid))
+            cmd = ["N_m3u8DL-RE", m3, "--save-name", f"{iid}_v", "--save-dir", str(WORKDIR),
                    "--tmp-dir", "/tmp/tmpdl", "--mux-after-done", "format=mp4",
                    "--select-video", f"res={quality}", "--select-audio", "best", "--no-log"]
             for k_, v_ in keys:
                 cmd += ["--key", f"{k_}:{v_}"]
-            active[iid] = {"bytes": 0, "speed": 0, "eta": 0}
-            mon = asyncio.create_task(monitor(iid))
-            subprocess.run(cmd, check=True, capture_output=True)
-            out = next(WORKDIR.glob("v.mp4"), None)
-            if out:
-                out = out.rename(base.with_suffix(".mp4"))
+            r_ = await asyncio.to_thread(subprocess.run, cmd, capture_output=True)
+            got = next(WORKDIR.glob(f"{iid}_v.mp4"), None)
+            if r_.returncode != 0 or not got:
+                out = base.with_suffix(".mp4")
+                enc = base.with_suffix(".enc.mp4")
+                r2 = await asyncio.to_thread(subprocess.run,
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", m3, "-c", "copy", str(enc)],
+                    capture_output=True)
+                if r2.returncode != 0:
+                    raise RuntimeError(r2.stderr.decode()[-200:])
+                a = ["mp4decrypt"]
+                for k_, v_ in keys:
+                    a += ["--key", f"{k_}:{v_}"]
+                r3 = await asyncio.to_thread(subprocess.run, a + [str(enc), str(out)],
+                                             capture_output=True)
+                enc.unlink(missing_ok=True)
+                if r3.returncode != 0:
+                    raise RuntimeError(r3.stderr.decode()[-200:])
+            else:
+                out = got
 
         elif kind == "pdf":
             ext = "pdf"
@@ -259,11 +275,14 @@ async def handle(sess, iid, url):
                 size = int(r.headers.get("Content-Length", 0)) or None
                 active[iid] = {"bytes": 0, "speed": 0, "eta": 0}
                 mon = asyncio.create_task(monitor(iid, size))
-                out.write_bytes(await r.read())
+                with open(out, "wb") as fh:
+                    async for chunk in r.content.iter_chunked(262144):
+                        fh.write(chunk)
             if d.get("decryption_key"):
                 dec = base.with_suffix(".dec.mp4")
-                subprocess.run(["mp4decrypt", "--key", f"1:{d['decryption_key']}",
-                                str(out), str(dec)], check=True)
+                await asyncio.to_thread(subprocess.run,
+                                        ["mp4decrypt", "--key", f"1:{d['decryption_key']}",
+                                         str(out), str(dec)], check=True)
                 out.unlink(); out = dec
 
         elif kind == "yt":
@@ -273,13 +292,19 @@ async def handle(sess, iid, url):
             if ck and Path(ck).exists():
                 cmd += ["--cookies", ck]
             cmd.append(d.get("video_id") or url)
-            subprocess.run(cmd, check=True, capture_output=True)
+            active[iid] = {"bytes": 0, "speed": 0, "eta": 0}
+            mon = asyncio.create_task(monitor(iid))
+            r_ = await asyncio.to_thread(subprocess.run, cmd, capture_output=True)
+            if r_.returncode != 0:
+                raise RuntimeError(r_.stderr.decode()[-200:])
             out = next(WORKDIR.glob(f"{iid}_*.mp4"), None)
 
         else:
             out = base.with_suffix(".mp4")
             async with sess.get(url, headers={"User-Agent": UA}) as r:
-                out.write_bytes(await r.read())
+                with open(out, "wb") as fh:
+                    async for chunk in r.content.iter_chunked(262144):
+                        fh.write(chunk)
 
         if not out or not out.exists():
             raise RuntimeError("फाइल नहीं बनी")
@@ -296,8 +321,6 @@ async def handle(sess, iid, url):
         for p in WORKDIR.glob(f"{iid}_*"):
             p.unlink(missing_ok=True)
         for p in WORKDIR.glob(f"th_{idx}.jpg"):
-            p.unlink(missing_ok=True)
-        for p in WORKDIR.glob("v.mp4"):
             p.unlink(missing_ok=True)
 
 async def upload(ch, path, caption, kind, thumb):
@@ -326,7 +349,8 @@ async def run_job(jid):
                     break
                 if free_gb() < MIN_FREE_GB:
                     q("UPDATE jobs SET status='paused' WHERE id=?", jid)
-                    await BOT.send_message(smsg[jid][0], "डिस्क कम — रोका। /clean")
+                    if jid in smsg:
+                        await BOT.send_message(smsg[jid][0], "डिस्क कम — रोका। /clean")
                     return
                 for att in (1, 2):
                     try:
@@ -743,6 +767,18 @@ async def c_ix(m: Message):
 async def ping(_):
     return web.Response(text="ok")
 
+COMMANDS = [
+    ("start", "panel"), ("login", "email|pass"), ("channel", "@channel"),
+    ("sync", "poora course"), ("test", "video_id"), ("preview", "caption dekho"),
+    ("go", "shuru"), ("pause", "roko"), ("resume", "chalao"), ("stop", "band"),
+    ("skip", "chhodo"), ("status", "live"), ("errors", "fail list"),
+    ("verify", "gin lo"), ("export", "json"), ("stats", "count"),
+    ("jobs", "job list"), ("quality", "480|720|1080"), ("brand", "@handle"),
+    ("course", "course name"), ("thumb", "photo bhejo"), ("limit", "n"),
+    ("order", "asc|desc"), ("clean", "temp saaf"), ("index", "renumber"),
+    ("reset", "sab saaf"),
+]
+
 async def main():
     global BOT
     if os.getenv("WVD_B64"):
@@ -755,8 +791,16 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     BOT = Bot(BOT_TOKEN, session=AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_API)),
               default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        await BOT.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS])
+    except Exception:
+        pass
     await BOT.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(BOT)
+    while True:
+        try:
+            await dp.start_polling(BOT)
+        except Exception:
+            await asyncio.sleep(5)
 
 if __name__ == "__main__":
     asyncio.run(main())
